@@ -1,100 +1,67 @@
-// Package emutex provides mutual exclusion for the group of entities.
-// The mutex remains locked unless all the appropriate entities are unlocked.
+// Package emutex provides mutual exclusion for groups of entities.
+// A lock is acquired only when all requested entity IDs are simultaneously
+// available, and it is held until Unlock is called with the same IDs.
 package emutex
 
 import (
-	"golang.org/x/exp/constraints"
+	"cmp"
 	"sync"
 )
 
-// Service describes the library interface.
-type Service[T constraints.Ordered] interface {
+// Service is the generic interface for entity-level mutual exclusion.
+// T must satisfy cmp.Ordered (e.g. int, string).
+type Service[T cmp.Ordered] interface {
 	Lock(ids []T)
 	Unlock(ids []T)
 }
 
-// NewService creates a new service instance for the specific entity's type.
-func NewService[T constraints.Ordered]() *EntityMutex[T] {
-	var condMux sync.Mutex
-	return &EntityMutex[T]{
-		unlockCondMux: &condMux,
-		unlockCond:    sync.NewCond(&condMux),
-		entityMux:     &sync.Mutex{},
-		entityLock:    make(map[T]bool),
-	}
-}
-
-// EntityMutex is a service implementation.
-type EntityMutex[T constraints.Ordered] struct {
-	// used for syncing the sync.Cond
-	unlockCondMux *sync.Mutex
-	// used for getting an update that indicates unlocked entities
-	unlockCond *sync.Cond
-
-	// used for locking/unlocking entities
-	entityMux *sync.Mutex
-	// storage of the locked/unlocked entities
+// EntityMutex implements Service. It prevents concurrent access to any
+// overlapping set of entity IDs.
+type EntityMutex[T cmp.Ordered] struct {
+	mux        sync.Mutex
+	cond       *sync.Cond
 	entityLock map[T]bool
 }
 
-// Lock locks the group of entities.
-func (s EntityMutex[T]) Lock(ids []T) {
-	// check if the required entities are unlocked
-	if s.tryLock(ids) {
-		// if yes then lock them and proceed
-		return
+// NewService creates a new EntityMutex for entities of type T.
+func NewService[T cmp.Ordered]() *EntityMutex[T] {
+	em := &EntityMutex[T]{
+		entityLock: make(map[T]bool),
 	}
-	// if we are here then at least one required entity is locked
-	for {
-		// waiting for update that should be sent when at least one entity is unlocked
-		s.unlockCondMux.Lock()
-		s.unlockCond.Wait()
-		s.unlockCondMux.Unlock()
-		// got an update
-		// check if the required entities are unlocked
-		if s.tryLock(ids) {
-			// if yes then lock them and proceed
-			return
-		}
-		// if no, then wait for another update
-	}
+	em.cond = sync.NewCond(&em.mux)
+	return em
 }
 
-// Unlock unlocks the group of entities.
-func (s EntityMutex[T]) Unlock(ids []T) {
-	s.entityMux.Lock()
-	// unlock the required entities
+// Lock blocks until all ids are simultaneously available, then marks them as
+// locked. It is safe to call concurrently from multiple goroutines.
+func (s *EntityMutex[T]) Lock(ids []T) {
+	s.mux.Lock()
+	defer s.mux.Unlock()
+	for !s.allAvailable(ids) {
+		s.cond.Wait()
+	}
 	for _, id := range ids {
-		s.entityLock[id] = false
+		s.entityLock[id] = true
 	}
-	s.entityMux.Unlock()
-	// send an update that indicates that some entities were unlocked
-	s.unlockCond.Broadcast()
 }
 
-// isAvailable checks if all required entities are unlocked
-func (s EntityMutex[T]) isAvailable(ids []T) bool {
-	var locked bool
+// Unlock releases all ids and wakes up any goroutines waiting in Lock.
+func (s *EntityMutex[T]) Unlock(ids []T) {
+	s.mux.Lock()
+	for _, id := range ids {
+		delete(s.entityLock, id)
+	}
+	s.mux.Unlock()
+	s.cond.Broadcast()
+}
+
+// allAvailable reports whether none of the ids is currently locked.
+// Must be called with s.mux held.
+func (s *EntityMutex[T]) allAvailable(ids []T) bool {
 	for _, id := range ids {
 		if s.entityLock[id] {
-			locked = true
-			break
+			return false
 		}
 	}
-	return !locked
-}
-
-// lock marks all required entities as locked
-func (s EntityMutex[T]) tryLock(ids []T) (success bool) {
-	s.entityMux.Lock()
-	defer s.entityMux.Unlock()
-	// check if the required entities are unlocked
-	if s.isAvailable(ids) {
-		// if yes then lock them
-		for _, id := range ids {
-			s.entityLock[id] = true
-		}
-		success = true
-	}
-	return
+	return true
 }
